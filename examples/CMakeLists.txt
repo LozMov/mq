@@ -1,0 +1,5 @@
+foreach(example hwserver hwclient wuserver wuclient coro_echo)
+  add_executable(${example} ${example}.cpp)
+  target_link_libraries(${example} PRIVATE mq::mq)
+  mq_set_warnings(${example})
+endforeach()
