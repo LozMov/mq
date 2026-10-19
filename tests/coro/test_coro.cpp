@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <stdexcept>
+#include <sys/eventfd.h>
+#include <unistd.h>
 #include <thread>
 #include <zmq.hpp>
 
@@ -209,4 +212,44 @@ TEST(Coro, DestroyLoopWithPendingTasks) {
     loop->run();
     rep.reset();  // pending recv completes with errc::closed (queued, not resumed)
     loop.reset(); // destroys the suspended task (ASan checks for leaks)
+}
+
+namespace {
+// Two watchers that become ready in the same epoll batch; whichever runs first
+// unwatches and destroys the other.
+struct Rival final : event_loop::fd_watcher {
+    event_loop& loop;
+    int fd;
+    std::unique_ptr<Rival>* other = nullptr;
+    int* calls;
+    Rival(event_loop& l, int* c) : loop(l), fd(::eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC)), calls(c) {
+        loop.watch_fd(fd, this);
+    }
+    ~Rival() {
+        loop.unwatch_fd(fd);
+        ::close(fd);
+    }
+    void on_ready() override {
+        ++*calls;
+        std::uint64_t v;
+        [[maybe_unused]] auto n = ::read(fd, &v, sizeof(v));
+        if (other) {
+            std::unique_ptr<Rival> victim = std::move(*other);
+            if (victim) victim->other = nullptr;
+            other = nullptr;
+        }
+    }
+};
+} // namespace
+
+TEST(Coro, WatcherDestroyedEarlierInSameBatchIsNotCalled) {
+    event_loop loop;
+    int calls = 0;
+    auto a = std::make_unique<Rival>(loop, &calls);
+    auto b = std::make_unique<Rival>(loop, &calls);
+    a->other = &b;
+    b->other = &a;
+    loop.run([](event_loop& l) -> task<void> { co_await l.sleep_for(20ms); }(loop));
+    EXPECT_EQ(calls, 1);
+    EXPECT_NE(a == nullptr, b == nullptr); // exactly one survived
 }

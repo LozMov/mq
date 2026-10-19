@@ -2,7 +2,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 namespace mq::detail {
@@ -13,17 +15,18 @@ public:
     virtual ~IoHandler() = default;
     virtual void in_event() {}
     virtual void out_event() {}
-    virtual void timer_event(int /*id*/) {}
     /// EPOLLERR/EPOLLHUP; by default the error is discovered via the read path.
     virtual void error_event() { in_event(); }
 };
 
 /// Level-triggered epoll reactor with a timer map driving the epoll timeout.
-/// Single-threaded: all methods must be called from the thread running loop().
+/// Single-threaded: all methods must be called from the thread running it.
+/// Used by the I/O threads and by mq::event_loop.
 class Reactor {
 public:
     struct Entry;
     using handle_t = Entry*;
+    using timer_id = std::uint64_t; ///< never 0
 
     Reactor();
     ~Reactor();
@@ -39,24 +42,27 @@ public:
     void set_pollout(handle_t h);
     void reset_pollout(handle_t h);
 
-    void add_timer(int timeout_ms, IoHandler* h, int id);
-    void cancel_timer(IoHandler* h, int id);
+    /// One-shot timer. Callbacks may add or cancel timers.
+    timer_id add_timer(int timeout_ms, std::move_only_function<void()> fn);
+    /// No-op if the timer already fired or was cancelled.
+    void cancel_timer(timer_id id);
 
     /// Run one iteration: wait for events (bounded by the next timer and
     /// `max_wait_ms`, -1 = unbounded), dispatch them, fire due timers.
     void run_once(int max_wait_ms = -1);
 
 private:
-    void update(Entry* e);
-    int execute_timers(); // returns ms until next timer, -1 if none
+    using clock = std::chrono::steady_clock;
+    using timer_map = std::multimap<clock::time_point, std::pair<timer_id, std::move_only_function<void()>>>;
 
-    struct Timer {
-        IoHandler* handler;
-        int id;
-    };
+    void update(Entry* e);
+    [[nodiscard]] int next_timeout() const; // ms until the next timer, -1 if none
+    void execute_timers();
 
     int epfd_;
-    std::multimap<std::chrono::steady_clock::time_point, Timer> timers_;
+    timer_map timers_;
+    std::unordered_map<timer_id, timer_map::iterator> timer_index_;
+    timer_id next_timer_ = 1;
     std::vector<Entry*> retired_;
 };
 

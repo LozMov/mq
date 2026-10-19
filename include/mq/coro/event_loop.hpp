@@ -7,15 +7,11 @@
 #include <deque>
 #include <exception>
 #include <functional>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 #include "mq/coro/task.hpp"
 
@@ -125,15 +121,9 @@ private:
     void poll_io(bool block);
     void rethrow_detached();
 
-    int epfd_ = -1;
-    int wake_fd_ = -1;
+    struct impl; // epoll reactor, timers, watched fds, posted closures
+    std::unique_ptr<impl> impl_;
     std::deque<std::coroutine_handle<>> ready_;
-    std::mutex post_mutex_;
-    std::vector<std::move_only_function<void()>> posted_;
-    std::multimap<clock::time_point, std::pair<timer_id, std::move_only_function<void()>>> timers_;
-    std::unordered_map<timer_id, decltype(timers_)::iterator> timer_index_;
-    timer_id next_timer_ = 1;
-    std::unordered_map<int, fd_watcher*> watchers_;
     std::unordered_set<void*> detached_frames_;
     std::exception_ptr detached_error_;
     std::atomic<bool> stop_{false};

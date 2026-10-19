@@ -16,12 +16,15 @@
 
 namespace mq::detail {
 
-/// Per-connection snapshot of the owning socket's options.
-struct EngineOptions {
+/// Per-endpoint snapshot of the owning socket's options, shared by its
+/// listener/connecter and every engine they create.
+struct ConnectionOptions {
     socket_type type = socket_type::pub;
     int sndhwm = 1000;
     int rcvhwm = 1000;
     int handshake_ivl = 30000;
+    int reconnect_ivl = 100;
+    int reconnect_ivl_max = 0;
     std::int64_t maxmsgsize = -1;
     int zmtp_minor = 1;
     intrusive_ptr<SubscriptionSet> subscriptions; ///< SUB only
@@ -33,10 +36,10 @@ struct EngineOptions {
 class Engine final : public IoObject {
 public:
     /// Creates the engine on `io` (must be called on that thread) and starts it.
-    static void create(IoThread& io, int fd, intrusive_ptr<Mailbox> sock_mbox, const EngineOptions& opts,
+    static void create(IoThread& io, int fd, intrusive_ptr<Mailbox> sock_mbox, const ConnectionOptions& opts,
                        std::uint64_t connecter_id);
 
-    Engine(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox, const EngineOptions& opts,
+    Engine(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox, const ConnectionOptions& opts,
            std::uint64_t connecter_id);
     ~Engine() override;
 
@@ -48,7 +51,6 @@ public:
 
 private:
     enum class State { greeting, handshake, active, closed };
-    enum Timer : int { handshake_timer = 1, linger_timer = 2 };
 
     static constexpr std::size_t in_capacity = 64 * 1024;
     static constexpr std::size_t direct_read_min = 8 * 1024;
@@ -58,7 +60,6 @@ private:
     void start();
     void in_event() override;
     void out_event() override;
-    void timer_event(int id) override;
     void error_event() override;
 
     bool process_input();         // false: engine stopped processing (error, stall)
@@ -74,8 +75,10 @@ private:
 
     int fd_;
     Reactor::handle_t handle_ = nullptr;
+    Reactor::timer_id handshake_timer_ = 0;
+    Reactor::timer_id linger_timer_ = 0;
     intrusive_ptr<Mailbox> sock_mbox_;
-    EngineOptions opts_;
+    ConnectionOptions opts_;
     std::uint64_t connecter_id_;
     intrusive_ptr<Pipe> pipe_;
     State state_ = State::greeting;

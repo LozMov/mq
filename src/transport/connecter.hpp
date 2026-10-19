@@ -10,7 +10,7 @@ namespace mq::detail {
 class Connecter final : public IoObject {
 public:
     Connecter(IoThread& io, std::uint64_t id, const TcpAddress& addr, intrusive_ptr<Mailbox> sock_mbox,
-              const EngineOptions& opts, int reconnect_ivl, int reconnect_ivl_max);
+              const ConnectionOptions& opts);
     ~Connecter() override;
 
     void start();
@@ -21,11 +21,8 @@ public:
     void engine_closed(bool was_connected);
 
 private:
-    enum : int { reconnect_timer = 1 };
-
     void in_event() override { out_event(); }
     void out_event() override;
-    void timer_event(int id) override;
 
     void start_connecting();
     void connected();
@@ -34,13 +31,11 @@ private:
 
     TcpAddress addr_;
     intrusive_ptr<Mailbox> sock_mbox_;
-    EngineOptions opts_;
-    int reconnect_ivl_;
-    int reconnect_ivl_max_;
+    ConnectionOptions opts_;
     int current_ivl_;
     int fd_ = -1;
     Reactor::handle_t handle_ = nullptr;
-    bool timer_armed_ = false;
+    Reactor::timer_id reconnect_timer_ = 0;
     bool terminated_ = false;
 };
 

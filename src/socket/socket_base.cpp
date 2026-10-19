@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -44,12 +45,14 @@ SocketBase::SocketBase(std::shared_ptr<ContextImpl> ctx, socket_type type)
 
 SocketBase::~SocketBase() { close(); }
 
-EngineOptions SocketBase::engine_options() const {
-    EngineOptions e;
+ConnectionOptions SocketBase::connection_options() const {
+    ConnectionOptions e;
     e.type = type_;
     e.sndhwm = opts_.sndhwm;
     e.rcvhwm = opts_.rcvhwm;
     e.handshake_ivl = opts_.handshake_ivl;
+    e.reconnect_ivl = opts_.reconnect_ivl;
+    e.reconnect_ivl_max = opts_.reconnect_ivl_max;
     e.maxmsgsize = opts_.maxmsgsize;
     e.zmtp_minor = opts_.zmtp_minor;
     e.subscriptions = subscription_set();
@@ -81,11 +84,8 @@ std::error_code SocketBase::bind(std::string_view endpoint) {
     IoThread& io = ctx_->choose_io_thread();
     const auto id = next_object_id();
     owned_.push_back({&io, id});
-    io.post([&io, id, fd, mb = mbox_, eo = engine_options()]() mutable {
-        auto l = std::make_unique<Listener>(io, id, fd, std::move(mb), eo);
-        Listener* raw = l.get();
-        io.add(std::move(l));
-        raw->start();
+    io.post([&io, id, fd, mb = mbox_, co = connection_options()]() mutable {
+        io.spawn<Listener>(id, fd, std::move(mb), co).start();
     });
     return {};
 }
@@ -100,12 +100,8 @@ std::error_code SocketBase::connect(std::string_view endpoint) {
     IoThread& io = ctx_->choose_io_thread();
     const auto id = next_object_id();
     owned_.push_back({&io, id});
-    io.post([&io, id, a = *addr, mb = mbox_, eo = engine_options(), ivl = opts_.reconnect_ivl,
-             ivl_max = opts_.reconnect_ivl_max]() mutable {
-        auto c = std::make_unique<Connecter>(io, id, a, std::move(mb), eo, ivl, ivl_max);
-        Connecter* raw = c.get();
-        io.add(std::move(c));
-        raw->start();
+    io.post([&io, id, a = *addr, mb = mbox_, co = connection_options()]() mutable {
+        io.spawn<Connecter>(id, a, std::move(mb), co).start();
     });
     return {};
 }
@@ -207,102 +203,95 @@ poll_events SocketBase::events(bool drain_fd) {
 
 // ------------------------------------------------------------- send/recv
 
-std::error_code SocketBase::send(message& msg, send_flags flags) {
-    if (closed_) return errc::closed;
-    msg.set_more(any(flags & send_flags::sndmore));
+template <class Op>
+std::error_code SocketBase::blocking(Op op, bool dontwait, int timeout_ms) {
     if (auto ec = process_commands(0)) return ec;
-    std::error_code ec = xsend(msg);
-    if (ec != errc::again || any(flags & send_flags::dontwait) || opts_.sndtimeo == 0) return ec;
+    std::error_code ec = op();
+    if (ec != errc::again || dontwait || timeout_ms == 0) return ec;
 
-    const Deadline deadline(opts_.sndtimeo);
+    const Deadline deadline(timeout_ms);
     for (;;) {
         const int left = deadline.remaining();
         if (left == 0) return errc::again;
         if (auto e = process_commands(left)) return e;
-        ec = xsend(msg);
+        ec = op();
         if (ec != errc::again) return ec;
     }
 }
 
+std::error_code SocketBase::send(message& msg, send_flags flags) {
+    if (closed_) return errc::closed;
+    msg.set_more(any(flags & send_flags::sndmore));
+    return blocking([&] { return xsend(msg); }, any(flags & send_flags::dontwait), opts_.sndtimeo);
+}
+
 std::error_code SocketBase::recv(message& msg, recv_flags flags) {
     if (closed_) return errc::closed;
-    if (auto ec = process_commands(0)) return ec;
-    std::error_code ec = xrecv(msg);
-    if (ec != errc::again || any(flags & recv_flags::dontwait) || opts_.rcvtimeo == 0) return ec;
-
-    const Deadline deadline(opts_.rcvtimeo);
-    for (;;) {
-        const int left = deadline.remaining();
-        if (left == 0) return errc::again;
-        if (auto e = process_commands(left)) return e;
-        ec = xrecv(msg);
-        if (ec != errc::again) return ec;
-    }
+    return blocking([&] { return xrecv(msg); }, any(flags & recv_flags::dontwait), opts_.rcvtimeo);
 }
 
 // ---------------------------------------------------------------- options
 
 std::error_code SocketBase::xsetopt(option_id, const void*, std::size_t) { return errc::invalid_option; }
 
+namespace {
+struct IntOption {
+    option_id id;
+    int SocketOptions::* field;
+    int min;
+    int max;
+};
+constexpr int no_max = std::numeric_limits<int>::max();
+constexpr IntOption int_options[] = {
+    {option_id::sndhwm, &SocketOptions::sndhwm, 0, no_max},
+    {option_id::rcvhwm, &SocketOptions::rcvhwm, 0, no_max},
+    {option_id::linger, &SocketOptions::linger, -1, no_max},
+    {option_id::sndtimeo, &SocketOptions::sndtimeo, -1, no_max},
+    {option_id::rcvtimeo, &SocketOptions::rcvtimeo, -1, no_max},
+    {option_id::reconnect_ivl, &SocketOptions::reconnect_ivl, -1, no_max},
+    {option_id::reconnect_ivl_max, &SocketOptions::reconnect_ivl_max, 0, no_max},
+    {option_id::handshake_ivl, &SocketOptions::handshake_ivl, 0, no_max},
+    {option_id::zmtp_minor, &SocketOptions::zmtp_minor, 0, 1},
+};
+const IntOption* find_int_option(option_id id) {
+    for (const auto& o : int_options)
+        if (o.id == id) return &o;
+    return nullptr;
+}
+} // namespace
+
 std::error_code SocketBase::set_option(option_id id, const void* data, std::size_t size) {
     if (closed_) return errc::closed;
-    auto as_int = [&](int& target, int min) -> std::error_code {
+    if (const IntOption* o = find_int_option(id)) {
         if (size != sizeof(int)) return errc::invalid_option;
         int v;
         std::memcpy(&v, data, sizeof(v));
-        if (v < min) return errc::invalid_option;
-        target = v;
-        return {};
-    };
-    switch (id) {
-    case option_id::sndhwm: return as_int(opts_.sndhwm, 0);
-    case option_id::rcvhwm: return as_int(opts_.rcvhwm, 0);
-    case option_id::linger: return as_int(opts_.linger, -1);
-    case option_id::sndtimeo: return as_int(opts_.sndtimeo, -1);
-    case option_id::rcvtimeo: return as_int(opts_.rcvtimeo, -1);
-    case option_id::reconnect_ivl: return as_int(opts_.reconnect_ivl, -1);
-    case option_id::reconnect_ivl_max: return as_int(opts_.reconnect_ivl_max, 0);
-    case option_id::handshake_ivl: return as_int(opts_.handshake_ivl, 0);
-    case option_id::zmtp_minor: {
-        int v = 0;
-        if (auto ec = as_int(v, 0)) return ec;
-        if (v > 1) return errc::invalid_option;
-        opts_.zmtp_minor = v;
+        if (v < o->min || v > o->max) return errc::invalid_option;
+        opts_.*o->field = v;
         return {};
     }
-    case option_id::maxmsgsize:
+    if (id == option_id::maxmsgsize) {
         if (size != sizeof(std::int64_t)) return errc::invalid_option;
         std::memcpy(&opts_.maxmsgsize, data, sizeof(std::int64_t));
         return {};
-    default:
-        // Handle pending attaches first so new peers see the change promptly.
-        if (auto ec = process_commands(0); ec && ec != errc::terminated) return ec;
-        return xsetopt(id, data, size);
     }
+    // Handle pending attaches first so new peers see the change promptly.
+    if (auto ec = process_commands(0); ec && ec != errc::terminated) return ec;
+    return xsetopt(id, data, size);
 }
 
 std::error_code SocketBase::get_option(option_id id, void* data, std::size_t size) const {
-    auto put_int = [&](int v) -> std::error_code {
+    if (const IntOption* o = find_int_option(id)) {
         if (size != sizeof(int)) return errc::invalid_option;
-        std::memcpy(data, &v, sizeof(v));
+        std::memcpy(data, &(opts_.*o->field), sizeof(int));
         return {};
-    };
-    switch (id) {
-    case option_id::sndhwm: return put_int(opts_.sndhwm);
-    case option_id::rcvhwm: return put_int(opts_.rcvhwm);
-    case option_id::linger: return put_int(opts_.linger);
-    case option_id::sndtimeo: return put_int(opts_.sndtimeo);
-    case option_id::rcvtimeo: return put_int(opts_.rcvtimeo);
-    case option_id::reconnect_ivl: return put_int(opts_.reconnect_ivl);
-    case option_id::reconnect_ivl_max: return put_int(opts_.reconnect_ivl_max);
-    case option_id::handshake_ivl: return put_int(opts_.handshake_ivl);
-    case option_id::zmtp_minor: return put_int(opts_.zmtp_minor);
-    case option_id::maxmsgsize:
+    }
+    if (id == option_id::maxmsgsize) {
         if (size != sizeof(std::int64_t)) return errc::invalid_option;
         std::memcpy(data, &opts_.maxmsgsize, sizeof(std::int64_t));
         return {};
-    default: return errc::invalid_option;
     }
+    return errc::invalid_option;
 }
 
 std::string SocketBase::get_string_option(option_id id) const {

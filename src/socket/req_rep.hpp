@@ -15,14 +15,14 @@ public:
     explicit Req(std::shared_ptr<ContextImpl> ctx) : SocketBase(std::move(ctx), socket_type::req) {}
 
 protected:
-    void xattach(Pipe* p) override;
+    void xattach(Pipe* p) override { lb_.attach(p); }
+    void xterminated(Pipe* p) override;
     std::error_code xsend(message& m) override;
     std::error_code xrecv(message& m) override;
     bool xhas_in() override;
     bool xhas_out() override;
     void xread_activated(Pipe* p) override;
     void xwrite_activated(Pipe* p) override { lb_.activated(p); }
-    void xterminated(Pipe* p) override;
 
 private:
     enum class State { send_start, send_more, recv_start, recv_more };
@@ -42,13 +42,12 @@ public:
 
 protected:
     void xattach(Pipe* p) override { fq_.attach(p); }
+    void xterminated(Pipe* p) override;
     std::error_code xsend(message& m) override;
     std::error_code xrecv(message& m) override;
     bool xhas_in() override;
     bool xhas_out() override { return state_ == State::send_start || state_ == State::send_more; }
     void xread_activated(Pipe* p) override { fq_.activated(p); }
-    void xwrite_activated(Pipe*) override {}
-    void xterminated(Pipe* p) override;
 
 private:
     enum class State { recv_start, recv_more, send_start, send_more };

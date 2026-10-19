@@ -17,13 +17,10 @@ public:
 
 protected:
     void xattach(Pipe* p) override;
+    void xterminated(Pipe* p) override;
     std::error_code xsend(message& m) override;
-    std::error_code xrecv(message& m) override;
-    bool xhas_in() override { return false; }
     bool xhas_out() override { return true; }
     void xread_activated(Pipe* p) override;
-    void xwrite_activated(Pipe*) override {}
-    void xterminated(Pipe* p) override;
 
 private:
     void read_subscriptions(Pipe* p);
@@ -31,7 +28,6 @@ private:
     void remove_subscription(std::span<const unsigned char> topic, Pipe* p);
 
     Trie<std::vector<Pipe*>> subs_;
-    std::vector<Pipe*> all_;
     std::vector<Pipe*> matched_; ///< recipients of the message being sent
     std::uint64_t gen_ = 0;
     bool more_ = false;
@@ -43,13 +39,10 @@ public:
 
 protected:
     void xattach(Pipe* p) override;
-    std::error_code xsend(message& m) override;
+    void xterminated(Pipe* p) override;
     std::error_code xrecv(message& m) override;
     bool xhas_in() override;
-    bool xhas_out() override { return false; }
-    void xread_activated(Pipe* p) override;
-    void xwrite_activated(Pipe*) override {}
-    void xterminated(Pipe* p) override;
+    void xread_activated(Pipe* p) override { fq_.activated(p); }
     std::error_code xsetopt(option_id id, const void* data, std::size_t size) override;
     [[nodiscard]] intrusive_ptr<SubscriptionSet> subscription_set() const override { return shared_; }
 

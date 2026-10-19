@@ -10,6 +10,7 @@
 #include "core/context_impl.hpp"
 #include "core/mailbox.hpp"
 #include "core/pipe.hpp"
+#include "mq/error.hpp"
 #include "mq/flags.hpp"
 #include "mq/message.hpp"
 #include "mq/options.hpp"
@@ -70,15 +71,15 @@ public:
 protected:
     SocketBase(std::shared_ptr<ContextImpl> ctx, socket_type type);
 
-    // ---- routing hooks ----
+    // ---- routing hooks (defaults suit a socket that cannot send/receive) ----
     virtual void xattach(Pipe* p) = 0;
-    virtual std::error_code xsend(message& msg) = 0; ///< errc::again if it would block
-    virtual std::error_code xrecv(message& msg) = 0; ///< errc::again if nothing ready
-    virtual bool xhas_in() = 0;
-    virtual bool xhas_out() = 0;
-    virtual void xread_activated(Pipe* p) = 0;
-    virtual void xwrite_activated(Pipe* p) = 0;
     virtual void xterminated(Pipe* p) = 0; ///< remove from routing structures
+    virtual std::error_code xsend(message&) { return errc::not_supported; } ///< errc::again if it would block
+    virtual std::error_code xrecv(message&) { return errc::not_supported; } ///< errc::again if nothing ready
+    virtual bool xhas_in() { return false; }
+    virtual bool xhas_out() { return false; }
+    virtual void xread_activated(Pipe*) {}
+    virtual void xwrite_activated(Pipe*) {}
     virtual std::error_code xsetopt(option_id id, const void* data, std::size_t size);
     [[nodiscard]] virtual intrusive_ptr<SubscriptionSet> subscription_set() const { return {}; }
 
@@ -86,8 +87,10 @@ protected:
 
 private:
     void process(Command& cmd);
+    template <class Op>
+    std::error_code blocking(Op op, bool dontwait, int timeout_ms);
     void handle_pipe_term(Pipe* p);
-    [[nodiscard]] EngineOptions engine_options() const;
+    [[nodiscard]] ConnectionOptions connection_options() const;
 
     struct Owned {
         IoThread* io;

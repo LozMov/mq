@@ -10,7 +10,7 @@
 namespace mq::detail {
 
 Listener::Listener(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox,
-                   const EngineOptions& opts)
+                   const ConnectionOptions& opts)
     : IoObject(io, id), fd_(fd), sock_mbox_(std::move(sock_mbox)), opts_(opts) {}
 
 Listener::~Listener() {

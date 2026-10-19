@@ -187,7 +187,15 @@ TEST(PubSub, ResubscribesAfterPublisherRestart) {
     }
     socket pub2(ctx, socket_type::pub);
     set_timeouts(pub2);
-    pub2.bind(ep);
+    // close() releases the listening port asynchronously on the I/O thread.
+    ASSERT_TRUE(mq::test::eventually([&] {
+        try {
+            pub2.bind(ep);
+            return true;
+        } catch (const mq::error&) {
+            return false;
+        }
+    }));
     sync_pubsub(pub2, sub);
     ASSERT_TRUE(pub2.send("u-dropped"));
     ASSERT_TRUE(pub2.send("t2"));

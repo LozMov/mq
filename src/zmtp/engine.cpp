@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <utility>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -13,20 +14,16 @@ namespace mq::detail {
 using zmtp::Decoder;
 using access = detail::msg_access;
 
-void Engine::create(IoThread& io, int fd, intrusive_ptr<Mailbox> sock_mbox, const EngineOptions& opts,
+void Engine::create(IoThread& io, int fd, intrusive_ptr<Mailbox> sock_mbox, const ConnectionOptions& opts,
                     std::uint64_t connecter_id) {
     if (io.stopping()) {
         ::close(fd);
         return;
     }
-    const auto id = next_object_id();
-    auto e = std::make_unique<Engine>(io, id, fd, std::move(sock_mbox), opts, connecter_id);
-    Engine* raw = e.get();
-    io.add(std::move(e));
-    raw->start();
+    io.spawn<Engine>(next_object_id(), fd, std::move(sock_mbox), opts, connecter_id).start();
 }
 
-Engine::Engine(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox, const EngineOptions& opts,
+Engine::Engine(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox, const ConnectionOptions& opts,
                std::uint64_t connecter_id)
     : IoObject(io, id), fd_(fd), sock_mbox_(std::move(sock_mbox)), opts_(opts), connecter_id_(connecter_id),
       inbuf_(std::make_unique<unsigned char[]>(in_capacity)), decoder_(opts.maxmsgsize) {
@@ -41,7 +38,7 @@ Engine::~Engine() {
 void Engine::start() {
     handle_ = io_.reactor().add_fd(fd_, this);
     io_.reactor().set_pollin(handle_);
-    if (opts_.handshake_ivl > 0) io_.reactor().add_timer(opts_.handshake_ivl, this, handshake_timer);
+    if (opts_.handshake_ivl > 0) handshake_timer_ = io_.reactor().add_timer(opts_.handshake_ivl, [this] { terminate(); });
 
     // Send our whole greeting right away; never wait for the peer's.
     std::array<unsigned char, zmtp::greeting_size> g;
@@ -238,7 +235,7 @@ void Engine::restart_input() {
 }
 
 void Engine::handshake_done() {
-    io_.reactor().cancel_timer(this, handshake_timer);
+    io_.reactor().cancel_timer(std::exchange(handshake_timer_, 0));
     state_ = State::active;
     pipe_ = make_intrusive<Pipe>(sock_mbox_, io_.mailbox(), opts_.sndhwm, opts_.rcvhwm);
     pipe_->eng_end = this;
@@ -341,13 +338,11 @@ void Engine::out_event() {
 
 // ---------------------------------------------------------------- lifecycle
 
-void Engine::timer_event(int) { terminate(); } // handshake or linger timeout
-
 void Engine::socket_closed(int linger_ms) {
     if (state_ == State::closed) return;
     socket_gone_ = true;
     if (linger_ms == 0) return terminate();
-    if (linger_ms > 0) io_.reactor().add_timer(linger_ms, this, linger_timer);
+    if (linger_ms > 0) linger_timer_ = io_.reactor().add_timer(linger_ms, [this] { terminate(); });
     if (input_stalled_) { // nobody reads any more: drop input, keep detecting EOF
         input_stalled_ = false;
         stalled_ = message();
@@ -364,8 +359,8 @@ void Engine::terminate() {
     if (state_ == State::closed) return;
     const bool was_active = state_ == State::active;
     state_ = State::closed;
-    io_.reactor().cancel_timer(this, handshake_timer);
-    io_.reactor().cancel_timer(this, linger_timer);
+    io_.reactor().cancel_timer(handshake_timer_); // timers capture `this`
+    io_.reactor().cancel_timer(linger_timer_);
     io_.reactor().rm_fd(handle_);
     ::close(fd_);
     fd_ = -1;
@@ -381,8 +376,9 @@ void Engine::terminate() {
         pipe_.reset();
     }
     stalled_ = message();
+    // connecter_id_ only ever names the Connecter that created us; it may be gone.
     if (connecter_id_)
-        if (auto* c = dynamic_cast<Connecter*>(io_.find(connecter_id_))) c->engine_closed(was_active);
+        if (auto* c = static_cast<Connecter*>(io_.find(connecter_id_))) c->engine_closed(was_active);
     io_.remove(id_);
 }
 

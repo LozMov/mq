@@ -6,8 +6,6 @@ namespace mq::detail {
 
 // ===================================================================== REQ
 
-void Req::xattach(Pipe* p) { lb_.attach(p); }
-
 void Req::xterminated(Pipe* p) {
     lb_.terminated(p);
     if (p == reply_pipe_) reply_pipe_ = nullptr;

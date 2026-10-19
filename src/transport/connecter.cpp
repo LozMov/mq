@@ -4,15 +4,16 @@
 #include <cerrno>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 #include "transport/tcp.hpp"
 
 namespace mq::detail {
 
 Connecter::Connecter(IoThread& io, std::uint64_t id, const TcpAddress& addr, intrusive_ptr<Mailbox> sock_mbox,
-                     const EngineOptions& opts, int reconnect_ivl, int reconnect_ivl_max)
+                     const ConnectionOptions& opts)
     : IoObject(io, id), addr_(addr), sock_mbox_(std::move(sock_mbox)), opts_(opts),
-      reconnect_ivl_(reconnect_ivl), reconnect_ivl_max_(reconnect_ivl_max), current_ivl_(reconnect_ivl) {}
+      current_ivl_(opts.reconnect_ivl) {}
 
 Connecter::~Connecter() {
     if (fd_ >= 0) ::close(fd_);
@@ -23,8 +24,7 @@ void Connecter::start() { start_connecting(); }
 void Connecter::terminate() {
     if (terminated_) return;
     terminated_ = true;
-    if (timer_armed_) io_.reactor().cancel_timer(this, reconnect_timer);
-    timer_armed_ = false;
+    io_.reactor().cancel_timer(std::exchange(reconnect_timer_, 0)); // captures `this`
     close_fd();
     io_.remove(id_);
 }
@@ -88,21 +88,18 @@ void Connecter::connected() {
 
 void Connecter::engine_closed(bool was_connected) {
     if (terminated_) return;
-    if (was_connected) current_ivl_ = reconnect_ivl_; // reset backoff after a successful session
+    if (was_connected) current_ivl_ = opts_.reconnect_ivl; // reset backoff after a successful session
     schedule_reconnect();
 }
 
 void Connecter::schedule_reconnect() {
-    if (terminated_ || timer_armed_) return;
-    if (reconnect_ivl_ < 0) return; // reconnection disabled
-    io_.reactor().add_timer(current_ivl_, this, reconnect_timer);
-    timer_armed_ = true;
-    if (reconnect_ivl_max_ > 0) current_ivl_ = std::min(current_ivl_ * 2, reconnect_ivl_max_);
-}
-
-void Connecter::timer_event(int) {
-    timer_armed_ = false;
-    if (!terminated_) start_connecting();
+    if (terminated_ || reconnect_timer_) return;
+    if (opts_.reconnect_ivl < 0) return; // reconnection disabled
+    reconnect_timer_ = io_.reactor().add_timer(current_ivl_, [this] {
+        reconnect_timer_ = 0;
+        if (!terminated_) start_connecting();
+    });
+    if (opts_.reconnect_ivl_max > 0) current_ivl_ = std::min(current_ivl_ * 2, opts_.reconnect_ivl_max);
 }
 
 } // namespace mq::detail

@@ -1,13 +1,58 @@
 #include "mq/coro/event_loop.hpp"
 
-#include <cerrno>
-#include <cstdint>
-#include <sys/epoll.h>
-#include <sys/eventfd.h>
-#include <system_error>
-#include <unistd.h>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "core/reactor.hpp"
+#include "core/signaler.hpp"
 
 namespace mq {
+
+// I/O and timers run on the same Reactor as mq's I/O threads, which also
+// guarantees that a watcher unregistered by an earlier callback in the same
+// epoll batch is never called.
+struct event_loop::impl {
+    // Forwards readiness of one fd to its fd_watcher.
+    struct watch final : detail::IoHandler {
+        fd_watcher* w = nullptr;
+        detail::Reactor::handle_t handle = nullptr;
+        void in_event() override { w->on_ready(); }
+    };
+    // Runs posted closures when the eventfd fires.
+    struct waker final : detail::IoHandler {
+        impl* self = nullptr;
+        void in_event() override { self->run_posted(); }
+    };
+
+    impl() {
+        wake.self = this;
+        wake_handle = reactor.add_fd(signaler.fd(), &wake);
+        reactor.set_pollin(wake_handle);
+    }
+    ~impl() {
+        for (auto& [fd, w] : watches) reactor.rm_fd(w->handle);
+        reactor.rm_fd(wake_handle);
+    }
+
+    void run_posted() {
+        signaler.drain();
+        std::vector<std::move_only_function<void()>> fns;
+        {
+            std::lock_guard lk(post_mutex);
+            fns.swap(posted);
+        }
+        for (auto& f : fns) f();
+    }
+
+    detail::Reactor reactor;
+    detail::Signaler signaler;
+    waker wake;
+    detail::Reactor::handle_t wake_handle = nullptr;
+    std::unordered_map<int, std::unique_ptr<watch>> watches;
+    std::mutex post_mutex;
+    std::vector<std::move_only_function<void()>> posted;
+};
 
 // Detached coroutine frame for spawn(): starts suspended, self-destroys on
 // completion, and registers itself with the loop so that destroying the loop
@@ -46,16 +91,7 @@ task<void> event_loop::run_wrapper_void(task<void> t, std::exception_ptr* ex, bo
     *done = true;
 }
 
-event_loop::event_loop() {
-    epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
-    wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (epfd_ < 0 || wake_fd_ < 0) throw std::system_error(errno, std::system_category(), "mq::event_loop");
-    epoll_event ev{};
-    ev.events = EPOLLIN;
-    ev.data.ptr = nullptr; // null = wakeup fd
-    ::epoll_ctl(epfd_, EPOLL_CTL_ADD, wake_fd_, &ev);
-    loop_thread_ = std::this_thread::get_id();
-}
+event_loop::event_loop() : impl_(std::make_unique<impl>()), loop_thread_(std::this_thread::get_id()) {}
 
 event_loop::~event_loop() {
     // Destroy pending detached tasks (their frames unregister themselves).
@@ -63,8 +99,6 @@ event_loop::~event_loop() {
         void* addr = *detached_frames_.begin();
         std::coroutine_handle<>::from_address(addr).destroy();
     }
-    ::close(wake_fd_);
-    ::close(epfd_);
 }
 
 bool event_loop::in_loop_thread() const noexcept { return std::this_thread::get_id() == loop_thread_; }
@@ -92,40 +126,32 @@ void event_loop::stop() {
 
 void event_loop::post(std::move_only_function<void()> fn) {
     {
-        std::lock_guard lk(post_mutex_);
-        posted_.push_back(std::move(fn));
+        std::lock_guard lk(impl_->post_mutex);
+        impl_->posted.push_back(std::move(fn));
     }
-    const std::uint64_t one = 1;
-    [[maybe_unused]] auto n = ::write(wake_fd_, &one, sizeof(one));
+    impl_->signaler.send();
 }
 
 void event_loop::watch_fd(int fd, fd_watcher* w) {
-    epoll_event ev{};
-    ev.events = EPOLLIN;
-    ev.data.ptr = w;
-    if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) < 0)
-        throw std::system_error(errno, std::system_category(), "mq::event_loop::watch_fd");
-    watchers_[fd] = w;
+    auto watch = std::make_unique<impl::watch>();
+    watch->w = w;
+    watch->handle = impl_->reactor.add_fd(fd, watch.get()); // throws std::system_error
+    impl_->reactor.set_pollin(watch->handle);
+    impl_->watches[fd] = std::move(watch);
 }
 
 void event_loop::unwatch_fd(int fd) {
-    ::epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
-    watchers_.erase(fd);
+    auto it = impl_->watches.find(fd);
+    if (it == impl_->watches.end()) return;
+    impl_->reactor.rm_fd(it->second->handle);
+    impl_->watches.erase(it);
 }
 
 event_loop::timer_id event_loop::add_timer(std::chrono::milliseconds d, std::move_only_function<void()> fn) {
-    const timer_id id = next_timer_++;
-    auto it = timers_.emplace(clock::now() + d, std::pair{id, std::move(fn)});
-    timer_index_.emplace(id, it);
-    return id;
+    return impl_->reactor.add_timer(static_cast<int>(d.count()), std::move(fn));
 }
 
-void event_loop::cancel_timer(timer_id id) {
-    if (auto it = timer_index_.find(id); it != timer_index_.end()) {
-        timers_.erase(it->second);
-        timer_index_.erase(it);
-    }
-}
+void event_loop::cancel_timer(timer_id id) { impl_->reactor.cancel_timer(id); }
 
 void event_loop::run_ready() {
     // Bounded so that a coroutine re-scheduling itself cannot starve I/O.
@@ -136,43 +162,6 @@ void event_loop::run_ready() {
     }
 }
 
-void event_loop::poll_io(bool block) {
-    // Wait for I/O, bounded by the next timer.
-    int timeout = -1;
-    if (!block) {
-        timeout = 0;
-    } else if (!timers_.empty()) {
-        auto ms = std::chrono::ceil<std::chrono::milliseconds>(timers_.begin()->first - clock::now()).count();
-        timeout = ms > 0 ? static_cast<int>(ms) : 0;
-    }
-
-    epoll_event events[64];
-    const int n = ::epoll_wait(epfd_, events, 64, timeout);
-    for (int i = 0; i < n; ++i) {
-        auto* w = static_cast<fd_watcher*>(events[i].data.ptr);
-        if (!w) {
-            std::uint64_t v;
-            [[maybe_unused]] auto r = ::read(wake_fd_, &v, sizeof(v));
-            std::vector<std::move_only_function<void()>> fns;
-            {
-                std::lock_guard lk(post_mutex_);
-                fns.swap(posted_);
-            }
-            for (auto& f : fns) f();
-        } else {
-            w->on_ready();
-        }
-    }
-
-    // Fire due timers.
-    const auto now = clock::now();
-    while (!timers_.empty() && timers_.begin()->first <= now) {
-        auto it = timers_.begin();
-        auto fn = std::move(it->second.second);
-        timer_index_.erase(it->second.first);
-        timers_.erase(it);
-        fn();
-    }
-}
+void event_loop::poll_io(bool block) { impl_->reactor.run_once(block ? -1 : 0); }
 
 } // namespace mq

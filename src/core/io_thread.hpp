@@ -54,6 +54,14 @@ public:
     // ---- I/O-thread-only API ----
     [[nodiscard]] bool stopping() const noexcept { return stopping_; }
     void add(std::unique_ptr<IoObject> obj);
+    /// Constructs T(*this, id, args...) and adds it; the caller then starts it.
+    template <class T, class... Args>
+    T& spawn(std::uint64_t id, Args&&... args) {
+        auto obj = std::make_unique<T>(*this, id, std::forward<Args>(args)...);
+        T& ref = *obj;
+        add(std::move(obj));
+        return ref;
+    }
     /// Deferred destruction: the object is deleted after the current loop iteration.
     void remove(std::uint64_t id);
     [[nodiscard]] IoObject* find(std::uint64_t id);

@@ -24,10 +24,7 @@ void erase_value(std::vector<Pipe*>& v, Pipe* p) {
 
 // ===================================================================== PUB
 
-void Pub::xattach(Pipe* p) {
-    all_.push_back(p);
-    read_subscriptions(p);
-}
+void Pub::xattach(Pipe* p) { read_subscriptions(p); }
 
 void Pub::xread_activated(Pipe* p) { read_subscriptions(p); }
 
@@ -64,7 +61,6 @@ void Pub::remove_subscription(std::span<const unsigned char> topic, Pipe* p) {
 }
 
 void Pub::xterminated(Pipe* p) {
-    erase_value(all_, p);
     erase_value(matched_, p);
     subs_.for_each([p](std::string_view, std::vector<Pipe*>& v) { erase_value(v, p); });
     subs_.prune([](const std::vector<Pipe*>& v) { return v.empty(); });
@@ -102,8 +98,6 @@ std::error_code Pub::xsend(message& m) {
     return {};
 }
 
-std::error_code Pub::xrecv(message&) { return errc::not_supported; }
-
 // ===================================================================== SUB
 
 void Sub::xattach(Pipe* p) {
@@ -136,8 +130,6 @@ void Sub::xattach(Pipe* p) {
     for (const auto& t : diff) emit(t, true);
     if (any_sent) p->sock_flush();
 }
-
-void Sub::xread_activated(Pipe* p) { fq_.activated(p); }
 
 void Sub::xterminated(Pipe* p) {
     fq_.terminated(p);
@@ -219,7 +211,5 @@ bool Sub::xhas_in() {
     has_prefetched_ = true;
     return true;
 }
-
-std::error_code Sub::xsend(message&) { return errc::not_supported; }
 
 } // namespace mq::detail

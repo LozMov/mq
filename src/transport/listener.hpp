@@ -9,7 +9,7 @@ namespace mq::detail {
 /// Engine for each on the least-loaded I/O thread.
 class Listener final : public IoObject {
 public:
-    Listener(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox, const EngineOptions& opts);
+    Listener(IoThread& io, std::uint64_t id, int fd, intrusive_ptr<Mailbox> sock_mbox, const ConnectionOptions& opts);
     ~Listener() override;
 
     void start();
@@ -22,7 +22,7 @@ private:
     int fd_;
     Reactor::handle_t handle_ = nullptr;
     intrusive_ptr<Mailbox> sock_mbox_;
-    EngineOptions opts_;
+    ConnectionOptions opts_;
 };
 
 } // namespace mq::detail

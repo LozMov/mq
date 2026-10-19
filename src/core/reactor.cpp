@@ -70,37 +70,40 @@ void Reactor::reset_pollout(handle_t e) {
     update(e);
 }
 
-void Reactor::add_timer(int timeout_ms, IoHandler* h, int id) {
-    timers_.emplace(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms), Timer{h, id});
+Reactor::timer_id Reactor::add_timer(int timeout_ms, std::move_only_function<void()> fn) {
+    const timer_id id = next_timer_++;
+    auto it = timers_.emplace(clock::now() + std::chrono::milliseconds(timeout_ms), std::pair{id, std::move(fn)});
+    timer_index_.emplace(id, it);
+    return id;
 }
 
-void Reactor::cancel_timer(IoHandler* h, int id) {
-    for (auto it = timers_.begin(); it != timers_.end(); ++it) {
-        if (it->second.handler == h && it->second.id == id) {
-            timers_.erase(it);
-            return;
-        }
+void Reactor::cancel_timer(timer_id id) {
+    if (auto it = timer_index_.find(id); it != timer_index_.end()) {
+        timers_.erase(it->second);
+        timer_index_.erase(it);
     }
 }
 
-int Reactor::execute_timers() {
+int Reactor::next_timeout() const {
     if (timers_.empty()) return -1;
-    const auto now = std::chrono::steady_clock::now();
-    while (!timers_.empty()) {
+    const auto ms = std::chrono::ceil<std::chrono::milliseconds>(timers_.begin()->first - clock::now()).count();
+    return ms > 0 ? static_cast<int>(ms) : 0;
+}
+
+void Reactor::execute_timers() {
+    const auto now = clock::now();
+    while (!timers_.empty() && timers_.begin()->first <= now) {
         auto it = timers_.begin();
-        if (it->first > now) {
-            auto ms = std::chrono::ceil<std::chrono::milliseconds>(it->first - now).count();
-            return static_cast<int>(ms);
-        }
-        Timer t = it->second;
+        // Unlink before calling, so the callback may add or cancel timers.
+        auto fn = std::move(it->second.second);
+        timer_index_.erase(it->second.first);
         timers_.erase(it);
-        t.handler->timer_event(t.id);
+        fn();
     }
-    return -1;
 }
 
 void Reactor::run_once(int max_wait_ms) {
-    int timeout = execute_timers();
+    int timeout = next_timeout();
     if (max_wait_ms >= 0 && (timeout < 0 || timeout > max_wait_ms)) timeout = max_wait_ms;
 
     std::array<epoll_event, 256> events;
@@ -123,6 +126,7 @@ void Reactor::run_once(int max_wait_ms) {
     }
     for (Entry* e : retired_) delete e;
     retired_.clear();
+    execute_timers();
 }
 
 } // namespace mq::detail
