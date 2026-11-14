@@ -18,6 +18,7 @@ mq_add_test_suite(mq_unit_tests unit
   unit/test_address.cpp
   unit/test_zmtp.cpp
   unit/test_trie.cpp
+  unit/test_pool.cpp
 )
 
 mq_add_test_suite(mq_integration_tests integration

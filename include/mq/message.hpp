@@ -24,13 +24,18 @@ struct msg_content {
     void (*ffn)(void* data, void* hint);
     void* hint;
 };
+
+/// Allocator for large message bodies: a per-thread pool that returns blocks
+/// freed on other threads to their owner (src/util/msg_pool.cpp).
+[[nodiscard]] void* alloc_body(std::size_t size) noexcept;
+void free_body(void* p) noexcept;
 } // namespace detail
 
 /// A single message frame. 64 bytes (one cache line), move-only.
 ///
 /// Representations:
 ///  - small (<= inline_capacity bytes): stored inline, no allocation;
-///  - large: one malloc holding a refcount header followed by the body;
+///  - large: one pooled allocation holding a refcount header followed by the body;
 ///  - zero-copy: wraps a user buffer plus a free function;
 ///  - constant: non-owning view of static data.
 ///
@@ -173,7 +178,8 @@ private:
             flags_ = 0;
             return;
         }
-        void* mem = std::malloc(sizeof(detail::msg_content) + size);
+        if (size > SIZE_MAX - sizeof(detail::msg_content)) throw std::bad_alloc();
+        void* mem = detail::alloc_body(sizeof(detail::msg_content) + size);
         if (!mem) throw std::bad_alloc();
         auto* c = new (mem) detail::msg_content{{1}, nullptr, nullptr};
         type_ = type_lmsg;
@@ -199,7 +205,7 @@ private:
         if ((flags_ & flag_shared) && c->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
         if (type_ == type_lmsg) {
             c->~msg_content();
-            std::free(c);
+            detail::free_body(c);
         } else {
             if (c->ffn) c->ffn(u_.l.data, c->hint);
             delete c;

@@ -21,6 +21,7 @@ add_library(mq STATIC
   socket/pub_sub.cpp
   socket/req_rep.cpp
   coro/event_loop.cpp
+  util/msg_pool.cpp
 )
 add_library(mq::mq ALIAS mq)
 
@@ -46,9 +47,11 @@ target_sources(mq PUBLIC
 target_include_directories(mq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(mq PUBLIC cxx_std_23)
 target_link_libraries(mq PUBLIC Threads::Threads)
+target_compile_definitions(mq PRIVATE MQ_MESSAGE_POOL=$<BOOL:${MQ_MESSAGE_POOL}>)
 mq_set_warnings(mq)
 
 # Interface target giving white-box tests access to the internal headers.
 add_library(mq_internal INTERFACE)
 target_include_directories(mq_internal INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mq_internal INTERFACE mq)
+target_compile_definitions(mq_internal INTERFACE MQ_MESSAGE_POOL=$<BOOL:${MQ_MESSAGE_POOL}>)

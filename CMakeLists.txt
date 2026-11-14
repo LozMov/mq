@@ -9,6 +9,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(MQ_BUILD_TESTS "Build mq unit/integration/interop tests" ON)
 option(MQ_BUILD_BENCH "Build mq vs libzmq benchmarks" ON)
 option(MQ_BUILD_EXAMPLES "Build mq examples" ON)
+option(MQ_MESSAGE_POOL "Pool message bodies per thread (OFF: plain malloc/free)" ON)
 set(MQ_SANITIZE "" CACHE STRING "Sanitizers to enable: '', 'address;undefined' or 'thread'")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
