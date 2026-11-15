@@ -2,9 +2,11 @@
 //
 //   mq_bench [--sizes 8,64,1024] [--runs 5] [--io-threads 1] [--hwm 0]
 //            [--thr-bytes 268435456] [--thr-max 5000000] [--lat-count 20000]
-//            [--pin 0] [--only thr|lat] [--libs mq,zmq] [--csv out.csv] [--quick]
+//            [--pin 0] [--only thr|lat] [--libs mq,zmq,coro] [--csv out.csv] [--quick]
 //
-// Runs are interleaved (mq, zmq, mq, zmq, ...) so drift affects both equally;
+// Libraries: "mq" and "zmq" use blocking calls; "coro" is mq driven by
+// coroutines (async_socket on an event_loop per side).
+// Runs are interleaved (mq, zmq, coro, mq, ...) so drift affects all equally;
 // the summary reports the median across runs.
 
 #include <algorithm>
@@ -16,8 +18,12 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
+#include "coro_harness.hpp"
 #include "harness.hpp"
 
 namespace {
@@ -33,14 +39,14 @@ struct Options {
     std::size_t lat_warmup = 2'000;
     bool do_thr = true;
     bool do_lat = true;
-    std::vector<std::string> libs{"mq", "zmq"};
+    std::vector<std::string> libs{"mq", "zmq", "coro"};
     std::string csv;
 };
 
 [[noreturn]] void usage(const char* argv0) {
     std::cerr << "usage: " << argv0
               << " [--sizes a,b,c] [--runs N] [--io-threads N] [--hwm N] [--thr-bytes N] [--thr-max N]\n"
-                 "       [--lat-count N] [--pin CPU] [--only thr|lat] [--libs mq,zmq] [--csv FILE] [--quick]\n";
+                 "       [--lat-count N] [--pin CPU] [--only thr|lat] [--libs mq,zmq,coro] [--csv FILE] [--quick]\n";
     std::exit(2);
 }
 
@@ -84,6 +90,8 @@ Options parse(int argc, char** argv) {
             o.do_lat = w == "lat";
         } else if (a == "--libs") {
             o.libs = split(next());
+            for (const auto& l : o.libs)
+                if (l != "mq" && l != "zmq" && l != "coro") usage(argv[0]);
         } else if (a == "--csv") {
             o.csv = next();
         } else if (a == "--quick") {
@@ -142,64 +150,102 @@ std::vector<double> collect(const std::vector<Row>& rows, const std::string& lib
     return v;
 }
 
+/// Ratio columns, shown when both libraries ran: thr a/b, lat p50(b)/p50(a).
+/// Either way > 1 means `a` is faster.
+constexpr std::pair<std::string_view, std::string_view> ratio_pairs[] = {{"mq", "zmq"}, {"coro", "zmq"}, {"coro", "mq"}};
+
 void print_summary(const std::vector<Row>& rows, const Options& o) {
-    const bool both = std::find(o.libs.begin(), o.libs.end(), "mq") != o.libs.end() &&
-                      std::find(o.libs.begin(), o.libs.end(), "zmq") != o.libs.end();
+    auto ran = [&](std::string_view lib) { return std::find(o.libs.begin(), o.libs.end(), lib) != o.libs.end(); };
+    std::vector<std::pair<std::string_view, std::string_view>> ratios;
+    for (const auto& p : ratio_pairs)
+        if (ran(p.first) && ran(p.second)) ratios.push_back(p);
+    auto ratio_header = [&] {
+        std::string h;
+        for (const auto& [a, b] : ratios) h += std::format(" {:>9}", std::format("{}/{}", a, b));
+        return h;
+    };
+    auto ratio_cell = [](double num, double den) {
+        return std::format(" {:>9}", den > 0 ? std::format("{:.2f}x", num / den) : std::string("-"));
+    };
+
     if (o.do_thr) {
         std::cout << std::format("\nPUB/SUB throughput (median of {} runs, io_threads={}, hwm={})\n", o.runs,
                                  o.cfg.io_threads, o.cfg.hwm);
-        std::cout << std::format("{:>8} | {:>11} {:>6} {:>10} | {:>11} {:>6} {:>10} | {:>7}\n", "size", "mq msg/s",
-                                 "+-%", "mq MB/s", "zmq msg/s", "+-%", "zmq MB/s", "mq/zmq");
-        std::cout << std::string(91, '-') << "\n";
+        std::string h = std::format("{:>8} |", "size");
+        for (const auto& lib : o.libs) h += std::format(" {:>12} {:>6} {:>10} |", lib + " msg/s", "+-%", lib + " MB/s");
+        h += ratio_header();
+        std::cout << h << "\n" << std::string(h.size(), '-') << "\n";
         for (auto size : o.sizes) {
-            auto mq_r = collect(rows, "mq", "pubsub_thr", size, [](const Row& r) { return r.thr.msgs_per_s; });
-            auto zq_r = collect(rows, "zmq", "pubsub_thr", size, [](const Row& r) { return r.thr.msgs_per_s; });
-            const double m = bench::median(mq_r), z = bench::median(zq_r);
-            const double s = static_cast<double>(size) / 1e6;
-            std::cout << std::format("{:>8} | {:>11} {:>6.1f} {:>10.1f} | {:>11} {:>6.1f} {:>10.1f} | {:>7}\n", size,
-                                     human_rate(m), bench::stddev_pct(mq_r), m * s, human_rate(z),
-                                     bench::stddev_pct(zq_r), z * s,
-                                     both && z > 0 ? std::format("{:.2f}x", m / z) : std::string("-"));
+            auto rates = [&](std::string_view lib) {
+                return collect(rows, std::string(lib), "pubsub_thr", size,
+                               [](const Row& r) { return r.thr.msgs_per_s; });
+            };
+            std::string line = std::format("{:>8} |", size);
+            for (const auto& lib : o.libs) {
+                const auto v = rates(lib);
+                const double m = bench::median(v);
+                line += std::format(" {:>12} {:>6.1f} {:>10.1f} |", human_rate(m), bench::stddev_pct(v),
+                                    m * static_cast<double>(size) / 1e6);
+            }
+            for (const auto& [a, b] : ratios) line += ratio_cell(bench::median(rates(a)), bench::median(rates(b)));
+            std::cout << line << "\n";
         }
     }
     if (o.do_lat) {
         std::cout << std::format("\nREQ/REP round-trip latency in us (median of {} runs)\n", o.runs);
-        std::cout << std::format("{:>8} | {:>8} {:>8} {:>8} {:>9} | {:>8} {:>8} {:>8} {:>9} | {:>7}\n", "size",
-                                 "mq avg", "mq p50", "mq p99", "mq p99.9", "zmq avg", "zmq p50", "zmq p99",
-                                 "zmq p99.9", "p50 z/m");
-        std::cout << std::string(102, '-') << "\n";
+        std::string h = std::format("{:>8} |", "size");
+        for (const auto& lib : o.libs)
+            h += std::format(" {:>9} {:>9} {:>9} {:>10} |", lib + " avg", lib + " p50", lib + " p99", lib + " p99.9");
+        h += ratio_header();
+        std::cout << h << "\n" << std::string(h.size(), '-') << "\n";
         for (auto size : o.sizes) {
-            auto med = [&](const std::string& lib, auto get) {
-                return bench::median(collect(rows, lib, "reqrep_lat", size, get));
+            auto med = [&](std::string_view lib, auto get) {
+                return bench::median(collect(rows, std::string(lib), "reqrep_lat", size, get));
             };
             auto avg = [](const Row& r) { return r.lat.avg_us; };
             auto p50 = [](const Row& r) { return r.lat.p50_us; };
             auto p99 = [](const Row& r) { return r.lat.p99_us; };
             auto p999 = [](const Row& r) { return r.lat.p999_us; };
-            const double mp50 = med("mq", p50), zp50 = med("zmq", p50);
-            std::cout << std::format(
-                "{:>8} | {:>8.1f} {:>8.1f} {:>8.1f} {:>9.1f} | {:>8.1f} {:>8.1f} {:>8.1f} {:>9.1f} | {:>7}\n", size,
-                med("mq", avg), mp50, med("mq", p99), med("mq", p999), med("zmq", avg), zp50, med("zmq", p99),
-                med("zmq", p999), both && mp50 > 0 ? std::format("{:.2f}x", zp50 / mp50) : std::string("-"));
+            std::string line = std::format("{:>8} |", size);
+            for (const auto& lib : o.libs)
+                line += std::format(" {:>9.1f} {:>9.1f} {:>9.1f} {:>10.1f} |", med(lib, avg), med(lib, p50),
+                                    med(lib, p99), med(lib, p999));
+            for (const auto& [a, b] : ratios) line += ratio_cell(med(b, p50), med(a, p50));
+            std::cout << line << "\n";
         }
-        std::cout << "(p50 z/m > 1 means mq has lower median latency)\n";
     }
+    if (!ratios.empty()) std::cout << "(a/b > 1 means a is faster: higher throughput, or lower median latency)\n";
+}
+
+template <class L>
+bench::ThrResult run_thr(const Options& o, std::size_t size, std::size_t count) {
+    if constexpr (std::is_same_v<L, bench::CoroLib>)
+        return bench::run_pubsub_thr_coro(o.cfg, size, count);
+    else
+        return bench::run_pubsub_thr<L>(o.cfg, size, count);
+}
+
+template <class L>
+bench::LatResult run_lat(const Options& o, std::size_t size) {
+    if constexpr (std::is_same_v<L, bench::CoroLib>)
+        return bench::run_reqrep_lat_coro(o.cfg, size, o.lat_count, o.lat_warmup);
+    else
+        return bench::run_reqrep_lat<L>(o.cfg, size, o.lat_count, o.lat_warmup);
 }
 
 template <class L>
 void run_one(const Options& o, std::size_t size, int run, std::vector<Row>& rows) {
     if (o.do_thr) {
         const std::size_t count = std::clamp(o.thr_bytes / size, o.thr_min, o.thr_max);
-        Row r{std::string(L::name), "pubsub_thr", size, run, bench::run_pubsub_thr<L>(o.cfg, size, count), {}};
-        std::cerr << std::format("  {:<3} thr  size={:<6} run={} {:>9} msg/s {:>9.1f} MB/s{}\n", L::name, size, run,
+        Row r{std::string(L::name), "pubsub_thr", size, run, run_thr<L>(o, size, count), {}};
+        std::cerr << std::format("  {:<4} thr  size={:<6} run={} {:>9} msg/s {:>9.1f} MB/s{}\n", L::name, size, run,
                                  human_rate(r.thr.msgs_per_s), r.thr.mb_per_s,
                                  r.thr.loss_pct > 0 ? std::format(" loss={:.2f}%", r.thr.loss_pct) : "");
         rows.push_back(std::move(r));
     }
     if (o.do_lat) {
-        Row r{std::string(L::name), "reqrep_lat", size, run, {},
-              bench::run_reqrep_lat<L>(o.cfg, size, o.lat_count, o.lat_warmup)};
-        std::cerr << std::format("  {:<3} lat  size={:<6} run={} p50={:.1f}us p99={:.1f}us\n", L::name, size, run,
+        Row r{std::string(L::name), "reqrep_lat", size, run, {}, run_lat<L>(o, size)};
+        std::cerr << std::format("  {:<4} lat  size={:<6} run={} p50={:.1f}us p99={:.1f}us\n", L::name, size, run,
                                  r.lat.p50_us, r.lat.p99_us);
         rows.push_back(std::move(r));
     }
@@ -223,6 +269,8 @@ int main(int argc, char** argv) {
                         run_one<bench::MqLib>(o, size, run, rows);
                     else if (lib == "zmq")
                         run_one<bench::ZmqLib>(o, size, run, rows);
+                    else if (lib == "coro")
+                        run_one<bench::CoroLib>(o, size, run, rows);
                 }
     } catch (const std::exception& e) {
         std::cerr << "benchmark failed: " << e.what() << "\n";

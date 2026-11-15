@@ -4,6 +4,7 @@
 //  - PUB/SUB throughput: the subscriber times first..last message received;
 //  - REQ/REP latency: the requester times every individual round trip.
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -44,6 +45,35 @@ struct LatResult {
 namespace detail {
 constexpr unsigned char probe_tag = 0xA5;
 constexpr unsigned char payload_tag = 0x00;
+
+/// Rates from the subscriber's first..last timestamps (`received - 1` intervals).
+inline void finish_thr(ThrResult& res, std::size_t size, std::size_t count, clock::time_point t_first,
+                       clock::time_point t_last) {
+    res.elapsed_s = seconds(t_last - t_first);
+    const double msgs = res.received > 1 ? static_cast<double>(res.received - 1) : 0.0;
+    res.msgs_per_s = res.elapsed_s > 0 ? msgs / res.elapsed_s : 0;
+    res.mb_per_s = res.msgs_per_s * static_cast<double>(size) / 1e6;
+    res.loss_pct = 100.0 * (1.0 - static_cast<double>(res.received) / static_cast<double>(count));
+}
+
+/// Latency statistics from per-round-trip samples (sorts `rtt_ns`).
+inline LatResult finish_lat(std::vector<std::int64_t>& rtt_ns, std::size_t size, CpuTimes cpu) {
+    LatResult res;
+    res.cpu = cpu;
+    res.size = size;
+    res.count = rtt_ns.size();
+    double sum = 0;
+    for (auto v : rtt_ns) sum += static_cast<double>(v);
+    std::sort(rtt_ns.begin(), rtt_ns.end());
+    auto us = [](std::int64_t ns) { return static_cast<double>(ns) / 1000.0; };
+    res.avg_us = sum / static_cast<double>(rtt_ns.size()) / 1000.0;
+    res.p50_us = us(percentile(rtt_ns, 50));
+    res.p90_us = us(percentile(rtt_ns, 90));
+    res.p99_us = us(percentile(rtt_ns, 99));
+    res.p999_us = us(percentile(rtt_ns, 99.9));
+    res.max_us = us(rtt_ns.back());
+    return res;
+}
 
 } // namespace detail
 
@@ -140,12 +170,7 @@ ThrResult run_pubsub_thr(const Config& cfg, std::size_t size, std::size_t count)
     if (failed) throw std::runtime_error(std::string(L::name) + ": PUB/SUB throughput run failed (size " +
                                          std::to_string(size) + ")");
 
-    res.elapsed_s = seconds(t_last - t_first);
-    // `received - 1` intervals between first and last message.
-    const double msgs = res.received > 1 ? static_cast<double>(res.received - 1) : 0.0;
-    res.msgs_per_s = res.elapsed_s > 0 ? msgs / res.elapsed_s : 0;
-    res.mb_per_s = res.msgs_per_s * static_cast<double>(size) / 1e6;
-    res.loss_pct = 100.0 * (1.0 - static_cast<double>(res.received) / static_cast<double>(count));
+    finish_thr(res, size, count, t_first, t_last);
     return res;
 }
 
@@ -205,21 +230,7 @@ LatResult run_reqrep_lat(const Config& cfg, std::size_t size, std::size_t count,
         throw std::runtime_error(std::string(L::name) + ": REQ/REP latency run failed (size " +
                                  std::to_string(size) + ")");
 
-    LatResult res;
-    res.cpu = process_cpu() - cpu0;
-    res.size = size;
-    res.count = rtt_ns.size();
-    double sum = 0;
-    for (auto v : rtt_ns) sum += static_cast<double>(v);
-    std::sort(rtt_ns.begin(), rtt_ns.end());
-    auto us = [](std::int64_t ns) { return static_cast<double>(ns) / 1000.0; };
-    res.avg_us = sum / static_cast<double>(rtt_ns.size()) / 1000.0;
-    res.p50_us = us(percentile(rtt_ns, 50));
-    res.p90_us = us(percentile(rtt_ns, 90));
-    res.p99_us = us(percentile(rtt_ns, 99));
-    res.p999_us = us(percentile(rtt_ns, 99.9));
-    res.max_us = us(rtt_ns.back());
-    return res;
+    return finish_lat(rtt_ns, size, process_cpu() - cpu0);
 }
 
 } // namespace bench
