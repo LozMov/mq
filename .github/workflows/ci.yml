@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04   # GCC 13
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release
+            build_dir: build
+            sanitize: ""
+            ctest_exclude: bench
+            ctest_prefix: ""
+          - name: ASan+UBSan
+            build_dir: build-asan
+            sanitize: address;undefined
+            ctest_exclude: bench
+            ctest_prefix: ""
+          - name: TSan
+            build_dir: build-tsan
+            sanitize: thread
+            # libzmq is not instrumented -> skip interop
+            ctest_exclude: interop|bench
+            # recent kernels map memory where TSan can't cope unless ASLR is off
+            ctest_prefix: setarch x86_64 -R
+
+    env:
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      ASAN_OPTIONS: detect_leaks=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Conan
+        run: |
+          pip install "conan>=2,<3"
+          conan profile detect --force
+
+      - name: Cache Conan packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.conan2/p
+          key: conan-${{ runner.os }}-gcc13-${{ hashFiles('conanfile.txt') }}
+
+      - name: Conan install
+        run: conan install . --output-folder=build --build=missing
+
+      - name: Configure (Release)
+        if: matrix.sanitize == ''
+        run: cmake --preset conan-release -DMQ_BUILD_BENCH=OFF
+
+      - name: Configure (sanitizer)
+        if: matrix.sanitize != ''
+        run: >
+          cmake -S . -B ${{ matrix.build_dir }}
+          -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_MAP_IMPORTED_CONFIG_DEBUG=Release
+          "-DMQ_SANITIZE=${{ matrix.sanitize }}"
+          -DMQ_BUILD_BENCH=OFF -DMQ_BUILD_EXAMPLES=OFF
+
+      - name: Build
+        run: cmake --build ${{ matrix.build_dir }} -j $(nproc)
+
+      - name: Test
+        working-directory: ${{ matrix.build_dir }}
+        run: >
+          ${{ matrix.ctest_prefix }}
+          ctest -j $(nproc) --output-on-failure
+          -LE "${{ matrix.ctest_exclude }}"
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log-${{ matrix.name }}
+          path: ${{ matrix.build_dir }}/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
